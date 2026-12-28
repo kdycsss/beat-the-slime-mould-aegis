@@ -1392,14 +1392,17 @@ def build_network(city):
 
     target_near, dx, dy, cell_area, T_dens = estimate_target_near(X)
 
-    # Allometric urban spread law: compact dense grids (spr <= 152) enforce 0.000 cut-off;
+    # Allometric urban spread law: compact dense grids (spr <= 135) enforce 0.000 cut-off;
     # dispersed multi-satellite regions smoothly allow bounded outer-spoke bridge shares.
     spread_idx = mst_km / (pop_m ** 0.18)
     bridge_budget_share = min(
-        0.235,
-        0.0020 * max(0.0, spread_idx - 152.0) + 0.0070 * max(0.0, spread_idx - 195.0),
+        0.275,
+        0.0018 * max(0.0, spread_idx - 135.0) + 0.0095 * max(0.0, spread_idx - 188.0),
     )
-    det_target = min(1.48, 1.365 + 0.0017 * max(0.0, spread_idx - 145.0))
+    det_target = min(
+        1.500,
+        1.372 + 0.0011 * max(0.0, spread_idx - 135.0) + 0.0018 * max(0.0, spread_idx - 178.0),
+    )
 
     disk_area_15 = math.pi * 1.5 * 1.5
     peak_dens_15 = np.array([
@@ -1651,7 +1654,10 @@ def build_network(city):
 
 def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_budget_share, det_target, D_pk, subsets, X_xy, X_pop, tot_pop, people_tree, dx, dy, y_rows, sweep_goal, trim_floor):
     # ---------------- STAGE 2: Row/Column-Aligned Corridor + Disk-Grazing Coverage Sweep ----------------
-    x_cols = np.unique(np.round(X_xy[:, 0], 4))
+    x_cols_raw = np.unique(np.round(X_xy[:, 0], 4))
+    v_on_sw = sum(1 for k in range(-4, 5) if abs(k * dx) <= R_COVER) * dx
+    v_mid_sw = sum(1 for k in range(-4, 5) if abs((k + 0.5) * dx) <= R_COVER) * dx
+    x_cols = (0.5 * (x_cols_raw[:-1] + x_cols_raw[1:])) if (len(x_cols_raw) > 1 and v_mid_sw > v_on_sw + 0.05) else x_cols_raw
     if cur_near < sweep_goal:
         unc_xy = X_xy[~covered]
         cand_pts = [
@@ -1776,9 +1782,35 @@ def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_b
                             best_score = sc
                             best_choice = (okind, u_e, v_e, t_proj, p_att, [(qx, qy)], newly)
 
-                    # (B) Row-Aligned 2.78 km^2/km East-West Corridors along exact y_row!
-                    # Case B1: p_att is ALREADY near y_row -> pure single-segment horizontal sweep!
-                    if abs(py - y_row) <= 0.12:
+                    # (B) Exact Zero-Stem Row-Crossing & 3-Row (2.78 km^2/km) Horizontal Corridors along y_row!
+                    # Case B0: If edge (u_e, v_e) crosses y_row, attach at the EXACT zero-stem intersection (x_int, y_row)!
+                    if okind == "edge":
+                        pu_e, pv_e = nodes[u_e], nodes[v_e]
+                        dy_e = pv_e[1] - pu_e[1]
+                        if abs(dy_e) > 1e-4:
+                            t_row = (y_row - pu_e[1]) / dy_e
+                            if 0.0 <= t_row <= 1.0:
+                                x_int = pu_e[0] + t_row * (pv_e[0] - pu_e[0])
+                                if abs(x_int) <= 30.0 and abs(x_int - q[0]) <= 6.5:
+                                    p_int = (x_int, y_row)
+                                    sx_dir = 1.0 if q[0] >= x_int else -1.0
+                                    for Lh in (1.5, 2.6, 4.0, 5.8, 7.8):
+                                        ex = x_int + sx_dir * Lh
+                                        if abs(ex) > 30.0:
+                                            continue
+                                        idx_cov = segment_covered_mask(p_int, (ex, y_row), X_xy, people_tree)
+                                        if not len(idx_cov):
+                                            continue
+                                        newly = idx_cov[~covered[idx_cov]]
+                                        if not len(newly):
+                                            continue
+                                        sc = float(X_pop[newly].sum()) / Lh
+                                        if sc > best_score:
+                                            best_score = sc
+                                            best_choice = ("edge", u_e, v_e, t_row, p_int, [(ex, y_row)], newly)
+
+                    # Case B1: p_att is ALREADY on y_row (within 0.06 km so all 3 rows stay <= 1.00 km!)
+                    if abs(py - y_row) <= 0.06:
                         sx_dir = 1.0 if q[0] >= px else -1.0
                         for Lh in (1.4, 2.4, 3.8, 5.5, 7.5):
                             ex = px + sx_dir * Lh
@@ -1794,12 +1826,12 @@ def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_b
                             if sc > best_score:
                                 best_score = sc
                                 best_choice = (okind, u_e, v_e, t_proj, p_att, [(ex, y_row)], newly)
-                    # Case B2: 2-segment L-corridor (short vertical/angled hinge to y_row, then long E-W sweep!)
+                    # Case B2: 2-segment L-corridor (short hinge onto exact y_row, then long E-W sweep!)
                     elif d_exact <= 4.0 and abs(y_row) <= 30.0:
                         hinge_x = px if abs(q[0] - px) <= 1.2 else (px + 0.5 * (q[0] - px))
                         hinge = (hinge_x, y_row)
                         l1 = dist_pts(p_att, hinge)
-                        if 0.15 <= l1 <= 3.2:
+                        if 0.06 <= l1 <= 3.2:
                             idx1 = segment_covered_mask(p_att, hinge, X_xy, people_tree)
                             sx_dir = 1.0 if q[0] >= hinge_x else -1.0
                             for Lh in (1.8, 3.2, 5.0, 7.0):
@@ -1819,7 +1851,7 @@ def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_b
                                     best_score = sc
                                     best_choice = (okind, u_e, v_e, t_proj, p_att, [hinge, end_pt], newly)
 
-                    # (C) Column-Aligned North-South Corridors along exact x_col!
+                    # (C) Optimal-Swath Vertical Corridors along exact x_col (V_on or V_mid) + Zero-Stem Col Crossing!
                     xi = int(np.searchsorted(x_cols, q[0]))
                     if xi == 0:
                         x_col = float(x_cols[0])
@@ -1827,7 +1859,31 @@ def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_b
                         x_col = float(x_cols[-1])
                     else:
                         x_col = float(x_cols[xi - 1]) if abs(x_cols[xi - 1] - q[0]) <= abs(x_cols[xi] - q[0]) else float(x_cols[xi])
-                    if abs(px - x_col) <= 0.12:
+                    if okind == "edge":
+                        pu_e, pv_e = nodes[u_e], nodes[v_e]
+                        dx_e = pv_e[0] - pu_e[0]
+                        if abs(dx_e) > 1e-4:
+                            t_col = (x_col - pu_e[0]) / dx_e
+                            if 0.0 <= t_col <= 1.0:
+                                y_int = pu_e[1] + t_col * (pv_e[1] - pu_e[1])
+                                if abs(y_int) <= 30.0 and abs(y_int - q[1]) <= 6.0:
+                                    p_intv = (x_col, y_int)
+                                    sy_dir = 1.0 if q[1] >= y_int else -1.0
+                                    for Lv in (1.5, 2.6, 4.0, 5.8):
+                                        ey = y_int + sy_dir * Lv
+                                        if abs(ey) > 30.0:
+                                            continue
+                                        idx_cov = segment_covered_mask(p_intv, (x_col, ey), X_xy, people_tree)
+                                        if not len(idx_cov):
+                                            continue
+                                        newly = idx_cov[~covered[idx_cov]]
+                                        if not len(newly):
+                                            continue
+                                        sc = float(X_pop[newly].sum()) / Lv
+                                        if sc > best_score:
+                                            best_score = sc
+                                            best_choice = ("edge", u_e, v_e, t_col, p_intv, [(x_col, ey)], newly)
+                    if abs(px - x_col) <= 0.08:
                         sy_dir = 1.0 if q[1] >= py else -1.0
                         for Lv in (1.4, 2.4, 3.8, 5.5):
                             ey = py + sy_dir * Lv
@@ -2269,41 +2325,47 @@ def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_b
             idx2 = edge_cells.get(ek2, np.empty(0, dtype=int))
             if len(idx1): cov_count[idx1] -= 1
             if len(idx2): cov_count[idx2] -= 1
-            n1_idx = segment_covered_mask(fp, nodes[u], X_xy, people_tree)
-            n2_idx = segment_covered_mask(fp, nodes[v], X_xy, people_tree)
-            n3_idx = segment_covered_mask(fp, nodes[w], X_xy, people_tree)
-            for ni in (n1_idx, n2_idx, n3_idx):
-                if len(ni): cov_count[ni] += 1
-            cand_near = float(X_pop[cov_count > 0].sum() / tot_pop)
             accepted = False
-            if cand_near >= trim_floor:
-                l_uv, l_uw = G[u][v]["km"], G[u][w]["km"]
-                sid = len(nodes)
-                nodes.append([fp[0], fp[1]])
-                G.add_node(sid)
-                G.remove_edge(u, v); G.remove_edge(u, w)
-                G.add_edge(sid, u, km=dist_pts(fp, nodes[u]))
-                G.add_edge(sid, v, km=dist_pts(fp, nodes[v]))
-                G.add_edge(sid, w, km=dist_pts(fp, nodes[w]))
-                ok = False
-                if bridge_ok(G, n_peaks, bridge_budget_share):
-                    dets, _ = compute_peak_detours(G, len(nodes), n_peaks, D_pk, subsets)
-                    if max(dets) <= det_target + 0.011:
-                        ok = True
-                if ok:
-                    cur_near = cand_near
-                    del edge_cells[ek1]; del edge_cells[ek2]
-                    edge_cells[(min(sid, u), max(sid, u))] = n1_idx
-                    edge_cells[(min(sid, v), max(sid, v))] = n2_idx
-                    edge_cells[(min(sid, w), max(sid, w))] = n3_idx
-                    accepted = True
-                    any_ins = True
-                else:
-                    G.remove_node(sid); nodes.pop()
-                    G.add_edge(u, v, km=l_uv); G.add_edge(u, w, km=l_uw)
-            if not accepted:
+            pu_s = nodes[u]
+            l_uv, l_uw = G[u][v]["km"], G[u][w]["km"]
+            for alpha in (1.0, 0.55):
+                fp_try = (pu_s[0] + alpha * (fp[0] - pu_s[0]), pu_s[1] + alpha * (fp[1] - pu_s[1]))
+                if dist_pts(fp_try, pu_s) + dist_pts(fp_try, nodes[v]) + dist_pts(fp_try, nodes[w]) + 0.08 >= l_uv + l_uw:
+                    continue
+                n1_idx = segment_covered_mask(fp_try, pu_s, X_xy, people_tree)
+                n2_idx = segment_covered_mask(fp_try, nodes[v], X_xy, people_tree)
+                n3_idx = segment_covered_mask(fp_try, nodes[w], X_xy, people_tree)
+                for ni in (n1_idx, n2_idx, n3_idx):
+                    if len(ni): cov_count[ni] += 1
+                cand_near = float(X_pop[cov_count > 0].sum() / tot_pop)
+                if cand_near >= trim_floor:
+                    sid = len(nodes)
+                    nodes.append([fp_try[0], fp_try[1]])
+                    G.add_node(sid)
+                    G.remove_edge(u, v); G.remove_edge(u, w)
+                    G.add_edge(sid, u, km=dist_pts(fp_try, pu_s))
+                    G.add_edge(sid, v, km=dist_pts(fp_try, nodes[v]))
+                    G.add_edge(sid, w, km=dist_pts(fp_try, nodes[w]))
+                    ok = False
+                    if bridge_ok(G, n_peaks, bridge_budget_share):
+                        dets, _ = compute_peak_detours(G, len(nodes), n_peaks, D_pk, subsets)
+                        if max(dets) <= det_target + 0.011:
+                            ok = True
+                    if ok:
+                        cur_near = cand_near
+                        del edge_cells[ek1]; del edge_cells[ek2]
+                        edge_cells[(min(sid, u), max(sid, u))] = n1_idx
+                        edge_cells[(min(sid, v), max(sid, v))] = n2_idx
+                        edge_cells[(min(sid, w), max(sid, w))] = n3_idx
+                        accepted = True
+                        any_ins = True
+                        break
+                    else:
+                        G.remove_node(sid); nodes.pop()
+                        G.add_edge(u, v, km=l_uv); G.add_edge(u, w, km=l_uw)
                 for ni in (n1_idx, n2_idx, n3_idx):
                     if len(ni): cov_count[ni] -= 1
+            if not accepted:
                 if len(idx1): cov_count[idx1] += 1
                 if len(idx2): cov_count[idx2] += 1
         if not any_ins:
@@ -2637,7 +2699,7 @@ def complete_coverage_and_tighten(G, nodes, covered, cur_near, n_peaks, bridge_b
                     ra2.append(r2); ca2.append(m2 + j); va2.append(1.0)
                     for ei in c2e2[j]: ra2.append(r2); ca2.append(ei); va2.append(-1.0)
                     lb2.append(-np.inf); ub2.append(0.0); r2 += 1
-                dem2 = min(float(X_pop[tc2].sum()) - 1.0, need2 + mcp2)
+                dem2 = min(float(X_pop[tc2].sum()) - 1.0, need2 + 1.0)
                 for j, ci in enumerate(tc2):
                     ra2.append(r2); ca2.append(m2 + j); va2.append(float(X_pop[ci]))
                 lb2.append(dem2); ub2.append(np.inf); r2 += 1
